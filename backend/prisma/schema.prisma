@@ -1,0 +1,449 @@
+// ============================================================
+// SCA Platform — Prisma Schema
+// Source of truth: src/database/schema.dbml + schema.sql
+// ORM: Prisma | DB: PostgreSQL 14+
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// TIER 1 — Administrative, Inventory & Reporting Domain
+// ============================================================
+
+/// Root isolation boundary for all tenant data.
+/// V1 Community: single row with id = "default-community-tenant".
+/// V3 SaaS: one row per paying customer, RLS enforced on all child tables.
+model Organization {
+  id        String    @id @db.VarChar(36)
+  name      String    @default("default-community-tenant") @db.VarChar(255)
+  createdAt DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy String    @default("system") @db.VarChar(255) @map("created_by")
+  updatedAt DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy String    @default("system") @db.VarChar(255) @map("updated_by")
+  deletedAt DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  repositories          Repository[]
+  generatedReports      GeneratedReport[]
+  triageStates          VulnerabilityTriageState[]
+  riskAuditLogs         RiskAuditLog[]
+  users                 User[]
+  roles                 Role[]
+
+  @@map("organizations")
+}
+
+/// Repositories / projects tied to an organisation.
+/// Partial unique index (organization_id, name) WHERE deleted_at IS NULL
+/// is applied via raw SQL in the migration — Prisma does not model partial indexes.
+model Repository {
+  id             String    @id @db.VarChar(36)
+  organizationId String    @default("default-community-tenant") @db.VarChar(36) @map("organization_id")
+  name           String    @db.VarChar(255)
+  ecosystem      String    @db.VarChar(50)
+  repoUrl        String    @db.VarChar(500) @map("repo_url")
+  repoType       String    @db.VarChar(50) @map("repo_type")
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy      String    @default("system") @db.VarChar(255) @map("created_by")
+  updatedAt      DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy      String    @default("system") @db.VarChar(255) @map("updated_by")
+  deletedAt      DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scans        Scan[]
+
+  @@map("repositories")
+}
+
+/// Point-in-time scan execution record.
+/// No soft-delete — scan history is immutable evidence.
+/// No updatedAt — status transitions tracked via completedAt only.
+model Scan {
+  id            String    @id @db.VarChar(36)
+  repositoryId  String    @db.VarChar(36) @map("repository_id")
+  status        String    @db.VarChar(50)
+  triggeredMode String?   @db.VarChar(255) @map("triggered_mode")
+  scanLang      String?   @db.VarChar(255) @map("scan_lang")
+  createdAt     DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy     String    @default("system") @db.VarChar(255) @map("created_by")
+  completedAt   DateTime? @db.Timestamptz(6) @map("completed_at")
+
+  repository   Repository               @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  reports      GeneratedReport[]
+  components   ScanComponent[]
+  triageStates VulnerabilityTriageState[]
+
+  @@index([repositoryId])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("scans")
+}
+
+/// Compliance export generated from a scan.
+/// SHA-256 file_hash enables tamper-resistance.
+/// Soft-delete clears dashboard history while retaining the file in storage.
+/// No updatedAt — reports are immutable once generated.
+model GeneratedReport {
+  id             String    @id @db.VarChar(36)
+  scanId         String    @db.VarChar(36) @map("scan_id")
+  organizationId String    @default("default-community-tenant") @db.VarChar(36) @map("organization_id")
+  reportFormat   String    @db.VarChar(30) @map("report_format")
+  fileHash       String    @db.VarChar(64) @map("file_hash")
+  storagePath    String    @map("storage_path")
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy      String    @default("system") @db.VarChar(255) @map("created_by")
+  deletedAt      DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  scan         Scan         @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([scanId])
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@map("generated_reports")
+}
+
+// ============================================================
+// TIER 2 — Canonical Software Registry & Compliance Domain
+// ============================================================
+
+/// De-duplicated global component dictionary.
+/// One row per (ecosystem, package_name, version) triple.
+/// Shared across all tenants — no organizationId, no soft-delete.
+model MasterComponent {
+  id          String @id @db.VarChar(36)
+  packageName String @db.VarChar(255) @map("package_name")
+  version     String @db.VarChar(100)
+  ecosystem   String @db.VarChar(50)
+  purl        String @unique @db.VarChar(500)
+
+  metadata          ComponentMetadata?
+  componentLicenses ComponentLicense[]
+  scanComponents    ScanComponent[]
+
+  @@unique([ecosystem, packageName, version], name: "unique_package_identity")
+  @@index([ecosystem, packageName, version], name: "idx_master_pkg_lookup")
+  @@map("master_components")
+}
+
+/// 1:1 supplementary metadata for a component.
+/// Separated so the sync worker can update non-critical fields
+/// without touching the canonical identity in master_components.
+model ComponentMetadata {
+  componentId  String    @id @db.VarChar(36) @map("component_id")
+  releaseDate  DateTime? @db.Date @map("release_date")
+  isDeprecated Boolean   @default(false) @map("is_deprecated")
+  createdAt    DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy    String    @default("sync_worker") @db.VarChar(255) @map("updated_by")
+
+  component MasterComponent @relation(fields: [componentId], references: [id], onDelete: Cascade)
+
+  @@map("component_metadata")
+}
+
+/// Static SPDX license lookup list.
+/// id IS the SPDX short identifier — e.g. MIT, Apache-2.0, GPL-3.0-or-later.
+/// No audit columns — reference / seed data.
+model License {
+  id         String @id @db.VarChar(50)
+  name       String @db.VarChar(255)
+  isCopyleft Boolean @default(false) @map("is_copyleft")
+
+  componentLicenses ComponentLicense[]
+
+  @@map("licenses")
+}
+
+/// Many-to-many junction — supports dual/multi-licensing per component version.
+/// Composite PK only — no surrogate key.
+model ComponentLicense {
+  componentId String @db.VarChar(36) @map("component_id")
+  licenseId   String @db.VarChar(50) @map("license_id")
+
+  component MasterComponent @relation(fields: [componentId], references: [id], onDelete: Cascade)
+  license   License         @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+
+  @@id([componentId, licenseId])
+  @@index([licenseId])
+  @@map("component_licenses")
+}
+
+/// Flattened ingestion results linking a scan to a detected component.
+/// Composite PK (scan_id, component_id) — no surrogate key.
+/// isTransitive=false = direct root dependency.
+model ScanComponent {
+  scanId       String  @db.VarChar(36) @map("scan_id")
+  componentId  String  @db.VarChar(36) @map("component_id")
+  isTransitive Boolean @default(false) @map("is_transitive")
+
+  scan      Scan            @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  component MasterComponent @relation(fields: [componentId], references: [id])
+
+  @@id([scanId, componentId])
+  @@index([componentId])
+  @@map("scan_components")
+}
+
+// ============================================================
+// TIER 3 — Threat Intelligence Domain (OSV / NVD Split Model)
+// ============================================================
+
+/// Core CVE/advisory metadata — left side of the OSV/NVD split model.
+/// One row per vulnerability ID. Global, unsharded.
+/// cveId is the natural business key used as FK target in child tables.
+model Vulnerability {
+  id               String    @id @db.VarChar(36)
+  cveId            String    @unique @db.VarChar(50) @map("cve_id")
+  sourceIdentifier String?   @db.VarChar(100) @map("source_identifier")
+  description      String?
+  publishedDate    DateTime? @db.Date @map("published_date")
+  lastModifiedAt   DateTime? @db.Date @map("last_modified_at")
+  cweId            String?   @db.VarChar(20) @map("cwe_id")
+  cveStatus        String?   @db.VarChar(50) @map("cve_status")
+  severity         String?   @db.VarChar(20)
+  cvssMetrics      String[]  @default([]) @map("cvss_metrics")
+  // "references" is a reserved identifier — mapped to advisoryReferences in app code
+  advisoryRefs     Json?     @map("references")
+  globalTags       String[]  @default([]) @map("global_tags")
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy        String    @default("feed_worker") @db.VarChar(255) @map("updated_by")
+
+  affectedRanges VulnerabilityAffectedRange[]
+  triageStates   VulnerabilityTriageState[]
+
+  @@index([cveId])
+  @@index([severity])
+  @@index([publishedDate(sort: Desc)])
+  @@map("vulnerabilities")
+}
+
+/// Right side of the OSV/NVD split model.
+/// One CVE maps to N ranges across M ecosystems and packages.
+/// introducedNormalized / fixedNormalized are stubs for V2/V3 integer array comparison.
+model VulnerabilityAffectedRange {
+  id                   String   @id @db.VarChar(36)
+  cveId                String   @db.VarChar(50) @map("cve_id")
+  ecosystem            String   @db.VarChar(50)
+  packageName          String   @db.VarChar(255) @map("package_name")
+  rangeType            String   @default("SEMVER") @db.VarChar(20) @map("range_type")
+  introducedVersion    String?  @db.VarChar(100) @map("introduced_version")
+  fixedVersion         String?  @db.VarChar(100) @map("fixed_version")
+  lastKnownAffected    String?  @db.VarChar(100) @map("last_known_affected")
+  // V1: these columns default to NULL in the DB (no NOT NULL constraint).
+  // Prisma coerces NULL → [] on read. V2 normalization worker populates them.
+  introducedNormalized Int[]    @default([]) @map("introduced_normalized")
+  fixedNormalized      Int[]    @default([]) @map("fixed_normalized")
+  createdAt            DateTime @default(now()) @db.Timestamptz(6) @map("created_at")
+  updatedAt            DateTime @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy            String   @default("feed_worker") @db.VarChar(255) @map("updated_by")
+
+  vulnerability Vulnerability @relation(fields: [cveId], references: [cveId], onDelete: Cascade)
+
+  @@index([ecosystem, packageName], name: "idx_affected_pkg")
+  @@index([cveId, ecosystem], name: "idx_affected_cve_ecosystem")
+  @@index([rangeType], name: "idx_affected_range_type")
+  @@map("vulnerability_affected_ranges")
+}
+
+// ============================================================
+// TIER 4 — Risk Audit & Compliance Domain (Append-Only Lifecycle)
+// ============================================================
+
+/// Current definitive triage posture for a CVE within an org scan.
+/// Soft-delete resets to un-reviewed baseline.
+/// Every INSERT/UPDATE triggers fn_triage_audit_logger via DB trigger
+/// (defined in raw SQL migration — not representable in Prisma schema).
+/// Partial unique index (organization_id, cve_id) WHERE deleted_at IS NULL
+/// applied via raw SQL migration.
+model VulnerabilityTriageState {
+  id            String    @id @db.VarChar(36)
+  organizationId String   @default("default-community-tenant") @db.VarChar(36) @map("organization_id")
+  scanId        String    @db.VarChar(36) @map("scan_id")
+  cveId         String    @db.VarChar(50) @map("cve_id")
+  currentStatus String    @default("under_review") @db.VarChar(50) @map("current_status")
+  createdAt     DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy     String    @db.VarChar(255) @map("created_by")
+  updatedAt     DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy     String    @db.VarChar(255) @map("updated_by")
+  deletedAt     DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  organization  Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scan          Scan          @relation(fields: [scanId], references: [id])
+  vulnerability Vulnerability @relation(fields: [cveId], references: [cveId], onDelete: Cascade)
+
+  @@index([scanId])
+  @@index([cveId])
+  @@map("vulnerability_triage_states")
+}
+
+/// Strictly append-only compliance audit ledger.
+/// NEVER updated or deleted — no updatedAt, no deletedAt, ever.
+/// cveId is intentionally NOT a FK — log entries must survive CVE deletion.
+/// Populated exclusively via DB trigger fn_triage_audit_logger
+/// (defined in raw SQL migration).
+model RiskAuditLog {
+  id                   String   @id @db.VarChar(36)
+  organizationId       String   @default("default-community-tenant") @db.VarChar(36) @map("organization_id")
+  cveId                String   @db.VarChar(50) @map("cve_id")
+  previousStatus       String?  @db.VarChar(50) @map("previous_status")
+  newStatus            String   @db.VarChar(50) @map("new_status")
+  actorIdentity        String   @db.VarChar(255) @map("actor_identity")
+  justificationComment String   @map("justification_comment")
+  createdAt            DateTime @default(now()) @db.Timestamptz(6) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, cveId, createdAt(sort: Desc)], name: "idx_audit_timeline")
+  @@index([actorIdentity, createdAt(sort: Desc)], name: "idx_audit_actor")
+  @@map("risk_audit_logs")
+}
+
+// ============================================================
+// AUTH / RBAC / USER MANAGEMENT DOMAIN
+// Added in migration 0002_auth_rbac.
+// Partial unique indexes (active rows only), updated_at triggers, and
+// CHECK constraints are applied via raw SQL in that migration — not all are
+// expressible in the Prisma schema language.
+// ============================================================
+
+/// Platform user identity. Stores password hashes only (Argon2id).
+/// status: active | disabled | locked. metadata is an open JSONB bag for
+/// custom attributes (department, team, employee id, ...).
+model User {
+  id                  String    @id @db.VarChar(36)
+  organizationId      String    @default("default-community-tenant") @db.VarChar(36) @map("organization_id")
+  username            String    @db.VarChar(100)
+  email               String    @db.VarChar(255)
+  passwordHash        String    @map("password_hash")
+  firstName           String?   @db.VarChar(100) @map("first_name")
+  lastName            String?   @db.VarChar(100) @map("last_name")
+  status              String    @default("active") @db.VarChar(20)
+  failedLoginAttempts Int       @default(0) @map("failed_login_attempts")
+  lockedUntil         DateTime? @db.Timestamptz(6) @map("locked_until")
+  lastLoginAt         DateTime? @db.Timestamptz(6) @map("last_login_at")
+  metadata            Json      @default("{}")
+  createdAt           DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy           String    @default("system") @db.VarChar(255) @map("created_by")
+  updatedAt           DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy           String    @default("system") @db.VarChar(255) @map("updated_by")
+  deletedAt           DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  organization        Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userRoles           UserRole[]
+  sessions            Session[]
+  passwordResetTokens PasswordResetToken[]
+
+  @@index([organizationId])
+  @@map("users")
+}
+
+/// A named bundle of features. System roles (SUPER_ADMIN, TENANT_ADMIN, USER,
+/// AUDITOR) are seeded with is_system = true and must not be deleted.
+model Role {
+  id             String    @id @db.VarChar(36)
+  organizationId String    @default("default-community-tenant") @db.VarChar(36) @map("organization_id")
+  name           String    @db.VarChar(100)
+  description    String?   @db.VarChar(255)
+  isSystem       Boolean   @default(false) @map("is_system")
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy      String    @default("system") @db.VarChar(255) @map("created_by")
+  updatedAt      DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy      String    @default("system") @db.VarChar(255) @map("updated_by")
+  deletedAt      DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userRoles    UserRole[]
+  roleFeatures RoleFeature[]
+
+  @@index([organizationId])
+  @@map("roles")
+}
+
+/// An application capability (e.g. PROJECT_CREATE, SCAN_RUN). The `key` is the
+/// stable identifier checked by RequireFeature().
+model Feature {
+  id          String    @id @db.VarChar(36)
+  key         String    @db.VarChar(100)
+  description String?   @db.VarChar(255)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  createdBy   String    @default("system") @db.VarChar(255) @map("created_by")
+  updatedAt   DateTime  @default(now()) @updatedAt @db.Timestamptz(6) @map("updated_at")
+  updatedBy   String    @default("system") @db.VarChar(255) @map("updated_by")
+  deletedAt   DateTime? @db.Timestamptz(6) @map("deleted_at")
+
+  roleFeatures RoleFeature[]
+
+  @@map("features")
+}
+
+/// Many-to-many: users ↔ roles. A user may hold multiple roles.
+model UserRole {
+  userId     String   @db.VarChar(36) @map("user_id")
+  roleId     String   @db.VarChar(36) @map("role_id")
+  assignedAt DateTime @default(now()) @db.Timestamptz(6) @map("assigned_at")
+  assignedBy String   @default("system") @db.VarChar(255) @map("assigned_by")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@index([roleId])
+  @@map("user_roles")
+}
+
+/// Many-to-many: roles ↔ features. This is the permission assignment table.
+model RoleFeature {
+  roleId     String   @db.VarChar(36) @map("role_id")
+  featureId  String   @db.VarChar(36) @map("feature_id")
+  assignedAt DateTime @default(now()) @db.Timestamptz(6) @map("assigned_at")
+  assignedBy String   @default("system") @db.VarChar(255) @map("assigned_by")
+
+  role    Role    @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  feature Feature @relation(fields: [featureId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, featureId])
+  @@index([featureId])
+  @@map("role_features")
+}
+
+/// A login session. `id` is stable per login and embedded in the access token
+/// (sid claim); revoking the row invalidates that session's access tokens.
+/// refresh_token_hash is the SHA-256 of the current refresh token and rotates
+/// on every refresh — plaintext refresh tokens are never stored.
+model Session {
+  id               String    @id @db.VarChar(36)
+  userId           String    @db.VarChar(36) @map("user_id")
+  refreshTokenHash String    @unique @db.VarChar(64) @map("refresh_token_hash")
+  refreshExpiresAt DateTime  @db.Timestamptz(6) @map("refresh_expires_at")
+  revokedAt        DateTime? @db.Timestamptz(6) @map("revoked_at")
+  userAgent        String?   @db.VarChar(500) @map("user_agent")
+  ipAddress        String?   @db.VarChar(64) @map("ip_address")
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+  lastUsedAt       DateTime  @default(now()) @db.Timestamptz(6) @map("last_used_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+/// Single-use, expiring password reset token. Only the SHA-256 hash is stored.
+model PasswordResetToken {
+  id        String    @id @db.VarChar(36)
+  userId    String    @db.VarChar(36) @map("user_id")
+  tokenHash String    @unique @db.VarChar(64) @map("token_hash")
+  expiresAt DateTime  @db.Timestamptz(6) @map("expires_at")
+  usedAt    DateTime? @db.Timestamptz(6) @map("used_at")
+  createdAt DateTime  @default(now()) @db.Timestamptz(6) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}

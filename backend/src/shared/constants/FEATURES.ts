@@ -1,0 +1,92 @@
+/**
+ * FEATURES.ts — Centralized feature (permission) keys and system-role mapping.
+ *
+ * Feature keys are the stable identifiers checked by RequireFeature(). The
+ * ROLE_FEATURE_MATRIX seeds which features each system role grants.
+ */
+export const FEATURES = {
+  // Projects / repositories
+  PROJECT_CREATE: 'PROJECT_CREATE',
+  PROJECT_VIEW: 'PROJECT_VIEW',
+  PROJECT_UPDATE: 'PROJECT_UPDATE',
+  PROJECT_DELETE: 'PROJECT_DELETE',
+
+  // Scans
+  SCAN_CREATE: 'SCAN_CREATE',
+  SCAN_RUN: 'SCAN_RUN',
+  SCAN_CANCEL: 'SCAN_CANCEL',
+  SCAN_VIEW: 'SCAN_VIEW',
+
+  // Vulnerabilities
+  VULN_VIEW: 'VULN_VIEW',
+  VULN_TRIAGE: 'VULN_TRIAGE',
+
+  // Reports
+  REPORT_GENERATE: 'REPORT_GENERATE',
+
+  // User management
+  USER_CREATE: 'USER_CREATE',
+  USER_VIEW: 'USER_VIEW',
+  USER_UPDATE: 'USER_UPDATE',
+  USER_DISABLE: 'USER_DISABLE',
+
+  // Role management
+  ROLE_CREATE: 'ROLE_CREATE',
+  ROLE_VIEW: 'ROLE_VIEW',
+  ROLE_UPDATE: 'ROLE_UPDATE',
+  ROLE_DELETE: 'ROLE_DELETE',
+  ROLE_ASSIGN: 'ROLE_ASSIGN',
+
+  // Feature / permission management
+  FEATURE_CREATE: 'FEATURE_CREATE',
+  FEATURE_VIEW: 'FEATURE_VIEW',
+  FEATURE_UPDATE: 'FEATURE_UPDATE',
+  FEATURE_DELETE: 'FEATURE_DELETE',
+  FEATURE_ASSIGN: 'FEATURE_ASSIGN',
+
+  // Groups (placeholder capability per spec)
+  GROUP_CREATE: 'GROUP_CREATE',
+} as const;
+
+export type FeatureKey = (typeof FEATURES)[keyof typeof FEATURES];
+
+export const ALL_FEATURE_KEYS: FeatureKey[] = Object.values(FEATURES);
+
+/** System role names. */
+export const SYSTEM_ROLES = {
+  SUPER_ADMIN: 'SUPER_ADMIN',
+  TENANT_ADMIN: 'TENANT_ADMIN',
+  USER: 'USER',
+  AUDITOR: 'AUDITOR',
+} as const;
+
+export type SystemRole = (typeof SYSTEM_ROLES)[keyof typeof SYSTEM_ROLES];
+
+/** Which features each system role grants at seed time. */
+export const ROLE_FEATURE_MATRIX: Record<SystemRole, FeatureKey[]> = {
+  SUPER_ADMIN: ALL_FEATURE_KEYS,
+  TENANT_ADMIN: [
+    FEATURES.PROJECT_CREATE, FEATURES.PROJECT_VIEW, FEATURES.PROJECT_UPDATE, FEATURES.PROJECT_DELETE,
+    FEATURES.SCAN_CREATE, FEATURES.SCAN_RUN, FEATURES.SCAN_CANCEL, FEATURES.SCAN_VIEW,
+    FEATURES.VULN_VIEW, FEATURES.VULN_TRIAGE,
+    FEATURES.REPORT_GENERATE,
+    FEATURES.USER_CREATE, FEATURES.USER_VIEW, FEATURES.USER_UPDATE, FEATURES.USER_DISABLE,
+    FEATURES.ROLE_VIEW, FEATURES.ROLE_ASSIGN,
+    FEATURES.FEATURE_VIEW,
+    FEATURES.GROUP_CREATE,
+  ],
+  USER: [
+    FEATURES.PROJECT_VIEW,
+    FEATURES.SCAN_CREATE, FEATURES.SCAN_RUN, FEATURES.SCAN_VIEW,
+    FEATURES.VULN_VIEW, FEATURES.VULN_TRIAGE,
+    FEATURES.REPORT_GENERATE,
+  ],
+  AUDITOR: [
+    FEATURES.PROJECT_VIEW,
+    FEATURES.SCAN_VIEW,
+    FEATURES.VULN_VIEW,
+    FEATURES.USER_VIEW,
+    FEATURES.ROLE_VIEW,
+    FEATURES.FEATURE_VIEW,
+  ],
+};

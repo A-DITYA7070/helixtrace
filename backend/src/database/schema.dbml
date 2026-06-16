@@ -1,0 +1,313 @@
+// ============================================================
+// SCA Platform — Database Schema (DBML)
+// 4-Tier Architecture per PRD v1.0
+// Compatible: PostgreSQL 14+
+// V1 default: organization_id = 'default-community-tenant'
+// ============================================================
+
+Project sca_platform {
+  database_type: 'PostgreSQL'
+  Note: '''
+    SCA Platform — 4-Tier Schema
+    Tier 1: Admin / Inventory / Reporting
+    Tier 2: Canonical Software Registry
+    Tier 3: Threat Intelligence (OSV/NVD split model)
+    Tier 4: Risk Audit & Compliance (append-only ledger)
+  '''
+}
+
+// ============================================================
+// TIER 1 — Administrative, Inventory & Reporting Domain
+// ============================================================
+
+Table organizations {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  name              varchar(255)  [not null, default: 'default-community-tenant', note: 'V1 community fallback identity']
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  created_by        varchar(255)  [not null, default: 'system']
+  updated_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'Auto-refreshed by trigger on every UPDATE']
+  updated_by        varchar(255)  [not null, default: 'system', note: 'Set by application before each write']
+  deleted_at        timestamptz   [null, note: 'NULL = Active. Timestamp = Soft-deleted']
+
+  Note: '''
+    Root isolation boundary for all tenant data.
+    V1 Community: single row with id = "default-community-tenant".
+    V3 SaaS: one row per paying customer, RLS enforced on all child tables.
+    Partial unique index on (name) WHERE deleted_at IS NULL prevents
+    soft-delete collision when re-creating an org with the same name.
+  '''
+}
+
+Table repositories {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  organization_id   varchar(36)   [not null, ref: > organizations.id, note: 'DEFAULT = first row in organizations. ON DELETE CASCADE']
+  name              varchar(255)  [not null]
+  ecosystem         varchar(50)   [not null, note: 'npm | maven | pip | cargo | go | nuget']
+  repo_url          varchar(500)  [not null]
+  repo_type         varchar(50)   [not null, note: 'git | zip_upload | local']
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  created_by        varchar(255)  [not null, default: 'system']
+  updated_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'Auto-refreshed by trigger on every UPDATE']
+  updated_by        varchar(255)  [not null, default: 'system']
+  deleted_at        timestamptz   [null, note: 'NULL = Active. Partial unique idx on (organization_id, name) WHERE deleted_at IS NULL']
+
+  indexes {
+    (organization_id, name) [name: 'idx_repo_org_name_active', note: 'Partial — WHERE deleted_at IS NULL']
+  }
+
+  Note: '''
+    Repositories / projects tied to an organisation.
+    Uses a partial unique index (not a standard constraint) to handle
+    soft-delete collision: a deleted repo frees its name for re-use.
+    Challenge A mitigation: WHERE deleted_at IS NULL on the index.
+  '''
+}
+
+Table scans {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  repository_id     varchar(36)   [not null, ref: > repositories.id, note: 'ON DELETE CASCADE']
+  status            varchar(50)   [not null, note: 'processing | completed | failed']
+  triggered_mode    varchar(255)  [null, note: 'ci_cd | cli | web_upload']
+  scan_lang         varchar(255)  [null, note: 'PYTHON | JAVA | CSHARP | GO | JAVASCRIPT | RUST']
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  created_by        varchar(255)  [not null, default: 'system', note: 'Scanner runtime actor identity']
+  completed_at      timestamptz   [null, note: 'NULL until terminal status (completed | failed)']
+
+  Note: '''
+    Point-in-time scan execution record.
+    Intentionally no soft-delete (scan history is immutable evidence).
+    No updated_at — status transitions are tracked via scan_stage_logs
+    or the completed_at timestamp only.
+  '''
+}
+
+Table generated_reports {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  scan_id           varchar(36)   [not null, ref: > scans.id, note: 'ON DELETE CASCADE']
+  organization_id   varchar(36)   [not null, default: 'default-community-tenant', ref: > organizations.id, note: 'ON DELETE CASCADE']
+  report_format     varchar(30)   [not null, note: 'cyclonedx | spdx | html']
+  file_hash         varchar(64)   [not null, note: 'SHA-256 for integrity verification and tamper-resistance']
+  storage_path      text          [not null, note: 'Local filesystem path or cloud bucket URL (S3/GCS)']
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  created_by        varchar(255)  [not null, default: 'system']
+  deleted_at        timestamptz   [null, note: 'NULL = Active. Allows clearing report history without deleting the file backup']
+
+  Note: '''
+    Tracks every compliance export generated from a scan.
+    file_hash (SHA-256) enables tamper-resistance verification.
+    Soft-delete lets users clear dashboard history while the
+    underlying file in storage_path is retained for audit.
+    No updated_at — reports are immutable once generated.
+  '''
+}
+
+// ============================================================
+// TIER 2 — Canonical Software Registry & Compliance Domain
+// ============================================================
+
+Table master_components {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  package_name      varchar(255)  [not null]
+  version           varchar(100)  [not null]
+  ecosystem         varchar(50)   [not null, note: 'npm | pypi | maven | cargo | go | nuget']
+  purl              varchar(500)  [not null, note: 'Package URL — pkg:npm/lodash@4.17.21. Unique globally']
+
+  indexes {
+    (ecosystem, package_name, version) [unique, name: 'unique_package_identity']
+    (ecosystem, package_name, version) [name: 'idx_master_pkg_lookup']
+    purl                               [unique, name: 'idx_master_purl_unique']
+  }
+
+  Note: '''
+    De-duplicated global component dictionary.
+    One row per (ecosystem, package_name, version) triple.
+    Shared across all tenants — no organization_id, no soft-delete.
+    purl added per PRD feedback: required for SBOM generation (CycloneDX/SPDX).
+    V3: remains globally unsharded for unit economics efficiency.
+  '''
+}
+
+Table component_metadata {
+  component_id      varchar(36)   [pk, ref: - master_components.id, note: 'PK + FK → master_components ON DELETE CASCADE. 1:1 with master_components']
+  release_date      date          [null]
+  is_deprecated     boolean       [not null, default: false]
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'Auto-refreshed by trigger on every UPDATE']
+  updated_by        varchar(255)  [not null, default: 'sync_worker', note: 'Feed synchroniser identity']
+
+  Note: '''
+    Supplementary non-blocking registry metadata for a component.
+    Separated from master_components so the core lookup table stays
+    lean and the sync worker can update metadata independently
+    without touching the canonical identity record.
+  '''
+}
+
+Table licenses {
+  id                varchar(50)   [pk, note: 'SPDX short identifier — MIT | Apache-2.0 | GPL-3.0-or-later']
+  name              varchar(255)  [not null, note: 'Full human-readable license name']
+  is_copyleft       boolean       [not null, default: false]
+
+  Note: '''
+    Static SPDX license lookup list.
+    No audit columns — this is reference/seed data that rarely changes.
+    id IS the SPDX identifier, making joins human-readable.
+  '''
+}
+
+Table component_licenses {
+  component_id      varchar(36)   [not null, ref: > master_components.id, note: 'ON DELETE CASCADE']
+  license_id        varchar(50)   [not null, ref: > licenses.id, note: 'ON DELETE CASCADE']
+
+  indexes {
+    (component_id, license_id) [pk]
+  }
+
+  Note: '''
+    Many-to-many junction supporting dual/multi-licensing per component version.
+    e.g. lodash@4.17.21 can be simultaneously MIT AND Apache-2.0.
+    Pure junction — no surrogate PK needed.
+  '''
+}
+
+Table scan_components {
+  scan_id           varchar(36)   [not null, ref: > scans.id, note: 'ON DELETE CASCADE']
+  component_id      varchar(36)   [not null, ref: > master_components.id]
+  is_transitive     boolean       [not null, default: false, note: 'FALSE = direct root dependency. TRUE = transitive child']
+
+  indexes {
+    (scan_id, component_id) [pk]
+  }
+
+  Note: '''
+    Flattened ingestion results linking a scan execution to
+    a canonical component from the global registry.
+    Composite PK (scan_id, component_id) — no surrogate key.
+    is_transitive drives dependency depth classification for SBOM.
+  '''
+}
+
+// ============================================================
+// TIER 3 — Threat Intelligence Domain (Normalized OSV/NVD Split)
+// ============================================================
+
+Table vulnerabilities {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  cve_id            varchar(50)   [not null, unique, note: 'CVE-yyyy-nnnn or OSV identifier. Natural unique key']
+  source_identifier varchar(100)  [null, note: 'NVD | OSV | GHSA — originating feed']
+  description       text          [null]
+  published_date    date          [null]
+  last_modified_at  date          [null]
+  cwe_id            varchar(20)   [null, note: 'Common Weakness Enumeration ID e.g. CWE-79']
+  cve_status        varchar(50)   [null, note: 'ACTIVE | REJECTED | DISPUTED | MODIFIED']
+  severity          varchar(20)   [null, note: 'Critical | High | Medium | Low | None']
+  cvss_metrics      text[]        [null, note: 'Array of CVSS vector strings — CVSSv3 CVSSv4']
+  references        jsonb         [null, note: 'Structured advisory links and tags']
+  global_tags       varchar(50)[] [null, note: 'e.g. New | Exploited_In_Wild | KEV']
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'Auto-refreshed by trigger on every UPDATE']
+  updated_by        varchar(255)  [not null, default: 'feed_worker', note: 'Feed pipeline identity']
+
+  Note: '''
+    Core CVE/vulnerability metadata — the left side of the OSV split model.
+    Decoupled from affected ranges so a single CVE record covers
+    multiple ecosystems and packages via vulnerability_affected_ranges.
+    Global, unsharded — shared across all tenants.
+    cve_id is the natural business key used as FK target.
+    JIT cache: on a cache miss the AI engine writes here first,
+    then populates affected ranges, preventing duplicate API hits.
+  '''
+}
+
+Table vulnerability_affected_ranges {
+  id                      varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  cve_id                  varchar(50)   [not null, ref: > vulnerabilities.cve_id, note: 'ON DELETE CASCADE']
+  ecosystem               varchar(50)   [not null, note: 'npm | pypi | maven | cargo | go | nuget']
+  package_name            varchar(255)  [not null]
+  range_type              varchar(20)   [not null, default: 'SEMVER', note: 'SEMVER | ECOSYSTEM | GIT — OSV range type classification']
+  introduced_version      varchar(100)  [null, note: 'First version in which the vulnerability was introduced']
+  fixed_version           varchar(100)  [null, note: 'First version that is NOT affected (exclusive upper bound)']
+  last_known_affected     varchar(100)  [null, note: 'Inclusive upper bound when no fix exists yet']
+  introduced_normalized   int[]         [null, note: 'V2/V3: semver as integer array [major,minor,patch,pre_flag]']
+  fixed_normalized        int[]         [null, note: 'V2/V3: semver as integer array [major,minor,patch,pre_flag]']
+  created_at              timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at              timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'Auto-refreshed by trigger on every UPDATE']
+  updated_by              varchar(255)  [not null, default: 'feed_worker']
+
+  indexes {
+    (ecosystem, package_name)  [name: 'idx_affected_pkg']
+    (cve_id, ecosystem)        [name: 'idx_affected_cve_ecosystem']
+    range_type                 [name: 'idx_affected_range_type']
+  }
+
+  Note: '''
+    Right side of the OSV/NVD split model.
+    One CVE maps to N ranges across M ecosystems and packages.
+    range_type aligns with OSV spec:
+      SEMVER   — standard semantic version range comparison
+      ECOSYSTEM — ecosystem-native version scheme (e.g. PyPI epoch versions)
+      GIT      — git commit SHA range (introduced_version/fixed_version = commit SHA)
+    introduced_normalized / fixed_normalized are V2/V3 stubs for
+    native DB integer array comparison, avoiding runtime regex.
+    Pre-release flag convention: -1=alpha, -2=beta, 0=GA release.
+  '''
+}
+
+// ============================================================
+// TIER 4 — Risk Audit & Compliance Domain (Append-Only Lifecycle)
+// ============================================================
+
+Table vulnerability_triage_states {
+  id                varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  organization_id   varchar(36)   [not null, default: 'default-community-tenant', ref: > organizations.id, note: 'ON DELETE CASCADE. DEFAULT = first org id']
+  scan_id           varchar(36)   [not null, ref: > scan_components.scan_id, note: 'Scopes triage to a specific scan execution']
+  cve_id            varchar(50)   [not null, ref: > vulnerabilities.cve_id, note: 'ON DELETE CASCADE']
+  current_status    varchar(50)   [not null, default: 'under_review', note: 'exploitable | not_exploitable | conditional | under_review']
+  created_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`]
+  created_by        varchar(255)  [not null, note: 'Security analyst identity — mandatory']
+  updated_at        timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'Auto-refreshed by trigger on every UPDATE']
+  updated_by        varchar(255)  [not null, note: 'Security analyst identity — mandatory']
+  deleted_at        timestamptz   [null, note: 'NULL = Active. Soft-delete resets triage to un-reviewed baseline. Partial unique idx WHERE deleted_at IS NULL']
+
+  indexes {
+    (organization_id, cve_id) [name: 'idx_triage_unique_active', note: 'Partial — WHERE deleted_at IS NULL']
+  }
+
+  Note: '''
+    Current definitive triage state for a CVE within an organisation's scan.
+    Restricted to 4 status vectors per PRD: exploitable, not_exploitable,
+    conditional, under_review.
+    Soft-delete resets to un-reviewed baseline without destroying history —
+    the reset event is captured as a DELETED/RESET row in risk_audit_logs.
+    Challenge A: Partial unique index (organization_id, cve_id)
+    WHERE deleted_at IS NULL prevents collision on soft-deleted records.
+    Challenge D: Every write to this table triggers a DB-level trigger
+    that inserts into risk_audit_logs in the same transaction.
+  '''
+}
+
+Table risk_audit_logs {
+  id                    varchar(36)   [pk, note: 'App-generated UUIDv4/ULID']
+  organization_id       varchar(36)   [not null, default: 'default-community-tenant', ref: > organizations.id, note: 'ON DELETE CASCADE']
+  cve_id                varchar(50)   [not null, note: 'Denorm reference — not FK to preserve log on CVE deletion']
+  previous_status       varchar(50)   [null, note: 'NULL only on the very first triage event for this CVE']
+  new_status            varchar(50)   [not null, note: 'exploitable | not_exploitable | conditional | under_review | DELETED | RESET']
+  actor_identity        varchar(255)  [not null, note: 'Identical to created_by / updated_by on triage_states']
+  justification_comment text          [not null, note: 'Mandatory compliance sign-off text — enforced at app layer']
+  created_at            timestamptz   [not null, default: `CURRENT_TIMESTAMP`, note: 'APPEND-ONLY — no updated_at, no deleted_at, ever']
+
+  indexes {
+    (organization_id, cve_id, created_at) [name: 'idx_audit_timeline', note: 'DESC on created_at for chronological timeline queries']
+  }
+
+  Note: '''
+    Strictly append-only transactional audit ledger.
+    NEVER updated or deleted — no updated_at, no deleted_at columns.
+    cve_id is denormalised (not a FK) so log entries survive
+    even if a CVE is removed from the vulnerabilities table.
+    Populated exclusively via a DB-level trigger on
+    vulnerability_triage_states (INSERT / UPDATE / soft-DELETE).
+    Challenge D mitigation: trigger guarantees transactional alignment —
+    no triage change can exist without a corresponding audit row.
+  '''
+}

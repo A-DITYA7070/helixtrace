@@ -1,0 +1,23 @@
+# Local infrastructure for HelixTrace backend development.
+# Start with: docker compose up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: helixtrace-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: helixtrace
+      POSTGRES_PASSWORD: helixtrace
+      POSTGRES_DB: helixtrace
+    ports:
+      - "5432:5432"
+    volumes:
+      - helixtrace_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U helixtrace -d helixtrace"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  helixtrace_pgdata:
